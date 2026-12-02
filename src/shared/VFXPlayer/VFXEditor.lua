@@ -20,8 +20,25 @@ local SequenceEditor = require(script.Parent:WaitForChild("VFXSequenceEditor"))
 local TextureBrowser = require(script.Parent:WaitForChild("VFXTextureBrowser"))
 
 --the runtime's own timeline builder, so the bar the editor draws is sequenced by
---the same code that plays it
-local Utility = require(ReplicatedStorage.Client.Systems.VFXPlayerClient.Utility)
+--the same code that plays it. The runtime lives in the place rather than in the
+--plugin, so it is looked up when the timeline is drawn and not when this module
+--loads: requiring it up front would stop the window from existing at all in a place
+--that does not have it. Nil while it is not there.
+local function findRuntimeUtility()
+	local client = ReplicatedStorage:FindFirstChild("Client")
+	local systems = client and client:FindFirstChild("Systems")
+	local runtime = systems and systems:FindFirstChild("VFXPlayerClient")
+	local module = runtime and runtime:FindFirstChild("Utility")
+	if module == nil or not module:IsA("ModuleScript") then
+		return nil
+	end
+
+	local ok, result = pcall(require, module)
+	if not ok then
+		return nil
+	end
+	return result
+end
 
 local VFX_SEQUENCE_TAG = "VFXSequence"
 local MESH_EMITTER_TAG = "MeshEmitter"
@@ -1889,6 +1906,12 @@ function VFXEditor.Create(plugin: Plugin)
 		local emitters = collectEmitters(sequence)
 		if #emitters == 0 then
 			showTimelineHint("This sequence has no emitters.")
+			return
+		end
+
+		local Utility = findRuntimeUtility()
+		if Utility == nil then
+			showTimelineHint("The VFX runtime is not in this place, so stages cannot be drawn.")
 			return
 		end
 

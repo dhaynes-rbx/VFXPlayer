@@ -7,16 +7,25 @@ game:GetService("StarterPlayer")
 --ribbon is left with the one button that opens that window.
 local editorButton = toolbar:CreateButton("VFX Editor", "Inspect the VFX Sequences in this place", "rbxasset://studio_svg_textures/Shared/InsertableObjects/Dark/Standard/ParticleEmitter.png")
 
---Plugins start as soon as the place opens, which can be before the runtime is in
---it: a published place finishing its load, or Rojo syncing it in. The runtime's
---modules index one another directly, so all of them have to be present first.
-local runtime = ReplicatedStorage:WaitForChild("Client"):WaitForChild("Systems"):WaitForChild("VFXPlayerClient")
-for _, name in { "Sequence", "Utility", "LightDriver", "ParticleDriver", "MeshParticleDriver" } do
-    runtime:WaitForChild(name)
-end
-
-local Sequence = require(runtime.Sequence)
 local VFXEditor = require(script.Parent:WaitForChild("VFXEditor"))
+
+--Plugins start as soon as the place opens, which can be before the runtime is in
+--it: a published place finishing its load, or Rojo syncing it in. A place that is
+--not part of this project may never have it at all. The runtime's modules index
+--one another directly, so all of them have to be present first.
+--
+--This is awaited on its own thread so that the window and its button never depend
+--on it: only playing a preview does, and that can wait for it to turn up.
+local Sequence = nil
+
+task.spawn(function()
+    local runtime = ReplicatedStorage:WaitForChild("Client"):WaitForChild("Systems"):WaitForChild("VFXPlayerClient")
+    for _, name in { "Sequence", "Utility", "LightDriver", "ParticleDriver", "MeshParticleDriver" } do
+        runtime:WaitForChild(name)
+    end
+
+    Sequence = require(runtime.Sequence)
+end)
 
 local activeSequences = {}
 
@@ -124,6 +133,11 @@ end
 --play one sequence, replacing whatever was playing before
 local function onPlayRequested(sequence)
     activeSequences = {}
+
+    if Sequence == nil then
+        warn("VFXPlayer: cannot preview yet, ReplicatedStorage.Client.Systems.VFXPlayerClient is not in this place")
+        return
+    end
 
     ensureBaseAttributes(sequence)
     PlaySequence(sequence)
