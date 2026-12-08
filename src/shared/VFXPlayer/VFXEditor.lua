@@ -625,6 +625,77 @@ local function readProperty(inst: Instance, propertyName: string)
 	return value, true
 end
 
+--Whether a stage attribute part is listed for a given emitter kind, so the Copy To
+--dropdown can offer to create it on a target that does not have it yet.
+local function kindSupportsStagePart(kind: string, part: string): boolean
+	local parts = STAGE_ATTRIBUTE_PARTS[kind]
+	if parts == nil then
+		return false
+	end
+	for _, entry in parts do
+		if entry == part then
+			return true
+		end
+	end
+	return false
+end
+
+--How a copied value should land on `target`. Returns a function that performs the
+--write, or nil when the target cannot accept the value at all.
+--
+--`name` is the row's real attribute name (e.g. "BaseSize" or "HoldTintOverDuration"),
+--`label` is the display name the row was shortened to (e.g. "Size" or
+--"TintOverDuration"), `value` is the NumberSequence or ColorSequence being copied,
+--and `sourceKind` is the emitterKind of the source emitter.
+local function copyDestination(target: Instance, name: string, label: string, value: any, sourceKind: string): (() -> ())?
+	local valueType = typeof(value)
+
+	--1. The target already has the attribute under the same name with the same type.
+	local existing = target:GetAttribute(name)
+	if existing ~= nil and typeof(existing) == valueType then
+		return function()
+			target:SetAttribute(name, value)
+		end
+	end
+
+	--2. The target has a Base attribute for the display label (e.g. "BaseSize" for a
+	--   row labelled "Size"), and the driver overwrites the native property, so the
+	--   attribute is where the value must land.
+	local baseName = "Base" .. label
+	local baseExisting = target:GetAttribute(baseName)
+	if baseExisting ~= nil and typeof(baseExisting) == valueType then
+		return function()
+			target:SetAttribute(baseName, value)
+		end
+	end
+
+	--3. The target has a native property with the right type.
+	local propValue, propOk = readProperty(target, label)
+	if propOk and propValue ~= nil and typeof(propValue) == valueType then
+		return function()
+			(target :: any)[label] = value
+		end
+	end
+
+	--4. A stage attribute whose part the target's kind supports: create it.
+	local stage, part = stageAttribute(name)
+	if stage ~= nil and part ~= nil and kindSupportsStagePart(emitterKind(target), part) then
+		return function()
+			target:SetAttribute(name, value)
+		end
+	end
+
+	--5. A non-stage attribute (e.g. "ColorOverParticleLifetime") on the same kind of
+	--   emitter: create it, since the driver that reads it is the same.
+	if stage == nil and emitterKind(target) == sourceKind then
+		return function()
+			target:SetAttribute(name, value)
+		end
+	end
+
+	return nil
+end
+
 --Studio's undo stack only records what happens between these calls, so every
 --edit the pane makes has to run inside one. A write that throws -- a property
 --that turns out not to be settable, a value the engine rejects -- cancels the
@@ -2611,10 +2682,12 @@ function VFXEditor.Create(plugin: Plugin)
 		nameLabel.Text = entry.label
 		nameLabel.Parent = row
 
-		--A row that can be removed gives up the right-hand end of its editor to the
-		--button, so that the two never overlap; every other row keeps the full width
-		--it had.
-		local buttonRoom = if entry.remove ~= nil then ROW_BUTTON_SIZE + 4 else 0
+		--Each row button that is present gives up room at the editor's right-hand
+		--end, so the editor and the buttons never overlap.
+		local hasCopy = entry.copyTargets ~= nil
+		local hasRemove = entry.remove ~= nil
+		local buttonCount = (if hasCopy then 1 else 0) + (if hasRemove then 1 else 0)
+		local buttonRoom = if buttonCount > 0 then buttonCount * (ROW_BUTTON_SIZE + 4) else 0
 
 		local editor = Instance.new("Frame")
 		editor.Name = "Editor"
@@ -2636,9 +2709,12 @@ function VFXEditor.Create(plugin: Plugin)
 
 		fillEditor(editor, entry.value, entry.commit, entry.kind, title)
 
-		if entry.remove ~= nil then
-			--Level with the first line rather than centred, since a row grows downward
-			--when its editor does and the button belongs to the row's own line.
+		--The right-hand button slots are numbered from the edge inward: slot 0 is
+		--flush right, slot 1 is one button further in. Remove always takes the
+		--outermost slot, and copy sits beside it when both are present.
+		local nextSlot = 0
+
+		if hasRemove then
 			local button = makeRowButton("-", theme.subText)
 			button.Name = "Remove"
 			button.AnchorPoint = Vector2.new(1, 0)
@@ -2646,6 +2722,27 @@ function VFXEditor.Create(plugin: Plugin)
 			button.Parent = row
 
 			button.Activated:Connect(entry.remove)
+			nextSlot = 1
+		end
+
+		if hasCopy then
+			local copyBtn = makeRowButton(">", theme.subText)
+			copyBtn.Name = "CopyTo"
+			copyBtn.AnchorPoint = Vector2.new(1, 0)
+			copyBtn.Position = UDim2.new(1, -(nextSlot * (ROW_BUTTON_SIZE + 4)), 0, (ROW_HEIGHT - ROW_BUTTON_SIZE) // 2)
+			copyBtn.Parent = row
+
+			copyBtn.MouseEnter:Connect(function()
+				showTooltip(copyBtn, "Copy to\u{2026}")
+			end)
+			copyBtn.MouseLeave:Connect(function()
+				hideTooltip()
+			end)
+
+			copyBtn.Activated:Connect(function()
+				hideTooltip()
+				openDropdown(editor, entry.copyTargets())
+			end)
 		end
 
 		return row
@@ -3172,6 +3269,52 @@ function VFXEditor.Create(plugin: Plugin)
 				shown = part
 			end
 
+			--NumberSequence and ColorSequence rows on emitters get a "Copy To" button
+			--that lists every other emitter in the sequence that can accept the value.
+			local copyTargets = nil
+			local valueType = typeof(value)
+			if (valueType == "NumberSequence" or valueType == "ColorSequence") and onCommit ~= nil then
+				local sourceKind = emitterKind(emitter)
+
+				copyTargets = function()
+					local allEmitters = collectEmitters(sequence)
+					local items = {}
+
+					for _, target in allEmitters do
+						if target == emitter then
+							continue
+						end
+
+						local writer = copyDestination(target, name, label, value, sourceKind)
+						if writer == nil then
+							continue
+						end
+
+						local targetName = target.Name
+						local targetKind = emitterKind(target)
+
+						table.insert(items, {
+							text = string.format("%s (%s)", targetName, targetKind),
+							activate = function()
+								recorded("Copy " .. shown .. " to " .. targetName, writer)
+								requestParameterRefresh()
+								requestTimelineRefresh()
+							end,
+						})
+					end
+
+					if #items == 0 then
+						if #allEmitters <= 1 then
+							table.insert(items, { text = "This sequence has no other emitters." })
+						else
+							table.insert(items, { text = "No other emitter can accept " .. shown .. "." })
+						end
+					end
+
+					return items
+				end
+			end
+
 			table.insert(sections[section], {
 				label = shown,
 				fullName = name,
@@ -3186,6 +3329,7 @@ function VFXEditor.Create(plugin: Plugin)
 				--time the effect is loaded, and a native property is not an attribute
 				--to be taken away at all.
 				remove = if isStage then onRemove else nil,
+				copyTargets = copyTargets,
 			})
 		end
 
