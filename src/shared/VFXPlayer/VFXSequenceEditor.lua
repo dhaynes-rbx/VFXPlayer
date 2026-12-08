@@ -11,17 +11,12 @@
 	move it, click the surface to add one, right-click a keypoint to remove it,
 	and type exact values into the fields underneath.
 
-	A number keypoint also carries an envelope, the distance either way its value
-	is allowed to land at runtime, which the engine picks within per particle. It
-	is drawn as the two edges of a band around the curve and dragged by the
-	handles above and below the selected keypoint.
-
-	How tall the number plot is in the values it plots is the author's to set,
-	since VFX curves run anywhere from a few hundredths to a few hundred. It is
-	framed to the curve when the window opens, widens when something is dragged or
-	typed past an edge of it, and can be set outright in the Min and Max fields.
-	Changing it only changes what is on screen: nothing is written to the instance
-	and nothing lands on the undo stack.
+	Number sequences are drawn by the view further down this file, on top of
+	VFXSequenceModel. That view is a port of the super plugin's sequence editor:
+	an envelope band with drag handles, a gutter that scales the curve (Shift
+	scales about the midpoint), scroll-wheel zoom, middle-button pan, and fields
+	that can be typed or scrubbed. The model owns the curve and the view range.
+	Changing the range only changes what is on screen.
 
 	Colour sequences get a picker as well, for the same reason: Studio's colour
 	dialog has no plugin API either. It is the usual saturation/value square
@@ -35,10 +30,15 @@
 	passes in, one write per completed change, so each drag or typed value is a
 	single undo step.
 
-	Adapted from the editor of the same name in the ScatterGraph plugin.
+	The colour half was adapted from the editor of the same name in the
+	ScatterGraph plugin.
 ]]
 
 local UserInputService = game:GetService("UserInputService")
+
+local NumberMath = require(script.Parent.VFXNumberMath)
+local SequenceModel = require(script.Parent.VFXSequenceModel)
+local Scrub = require(script.Parent.VFXScrub)
 
 local VFXSequenceEditor = {}
 
@@ -55,21 +55,6 @@ local HUE_WIDTH = 18
 --next label along
 local LABEL_GAP = 2
 local FIELD_GAP = 6
---the Min and Max fields on the title's line, which frame the plot
-local RANGE_LABEL_WIDTH = 28
-local RANGE_BOX_WIDTH = 52
---The bar dragged to widen a keypoint's envelope. It runs vertically, from clear
---of the keypoint out to the edge of the band, which is the direction it is
---dragged in and gives a whole line's worth of it to aim at.
-local ENVELOPE_HANDLE_WIDTH = 5
-local ENVELOPE_HANDLE_MIN_LENGTH = 12
---How far a handle stays off the keypoint it belongs to. The two are the only
---things on the plot that are dragged, and they are dragged to different ends, so
---the gap is what keeps a press for one from ever landing on the other.
-local ENVELOPE_HANDLE_CLEARANCE = MARKER_SIZE // 2 + 4
---how far the envelope's own lines are taken back from the curve's, so that the
---curve stays the thing being read
-local ENVELOPE_FADE = 0.55
 --the width of the Remove button at the right-hand end of the same row, which
 --everything laid out from the left has to stop short of
 local REMOVE_WIDTH = 66
@@ -77,17 +62,6 @@ local REMOVE_WIDTH = 66
 --keep it visible against a colour of its own kind
 local CURSOR_SIZE = 9
 local RING_WIDTH = 1
-
---How much of the plot's own height is added beyond a value typed past an edge of
---it, so that what has just been given that value ends up inside the plot rather
---than sitting on its border.
-local RANGE_EPSILON = 0.05
---The span given to a curve that has no range of its own -- every keypoint at the
---same value -- since a plot of no height can be neither read nor dragged in. One
---is the range a NumberSequence nominally covers.
-local FLAT_RANGE_SPAN = 1
---and the floor under a range typed in by hand, for the same reason
-local RANGE_FLOOR = 1e-4
 
 -- Roblox rejects sequences outside these bounds, so the editor never lets the
 -- keypoints leave them: at least two keypoints, at most twenty, strictly
@@ -97,13 +71,12 @@ local MAX_KEYPOINTS = 20
 local MIN_GAP = 0.005
 
 local widget = nil
+--The plugin that created the widget. The number view's drag detectors use it to
+--set the cursor, including after a theme change rebuilds them.
+local hostPlugin = nil
 local ui = nil
 local state = nil
 local dragIndex = nil
--- Which keypoint's envelope the mouse is widening, if any. Mutually exclusive
--- with dragIndex for the same reason: a press starts one drag, and the handle
--- is a separate thing to grab from the keypoint it belongs to.
-local envelopeIndex = nil
 -- Which part of the colour picker the mouse is holding, if any: "plane" or
 -- "hue". Mutually exclusive with dragIndex, since a press starts one or the
 -- other.
@@ -117,12 +90,6 @@ local connections = {}
 
 local function color(guideColor: Enum.StudioStyleGuideColor, modifier: Enum.StudioStyleGuideModifier?): Color3
 	return settings().Studio.Theme:GetColor(guideColor, modifier)
-end
-
---Whether the value is made of colours, and so wants the picker, the hex field
---and the swatch.
-local function isColorKind(): boolean
-	return state.kind == "colorSequence" or state.kind == "color"
 end
 
 --Whether the value is a run of keypoints rather than a single colour. Only a
@@ -168,20 +135,12 @@ local function readKeypoints(kind: string, value: any)
 
 	if value ~= nil then
 		for _, keypoint in value.Keypoints do
-			if kind == "colorSequence" then
-				table.insert(keypoints, { time = keypoint.Time, color = keypoint.Value })
-			else
-				--the envelope comes along whether or not it is being edited, so that
-				--a curve authored with one does not lose it to an unrelated edit
-				table.insert(keypoints, { time = keypoint.Time, value = keypoint.Value, envelope = keypoint.Envelope })
-			end
+			table.insert(keypoints, { time = keypoint.Time, color = keypoint.Value })
 		end
 	end
 
 	if #keypoints < MIN_KEYPOINTS then
-		keypoints = if kind == "colorSequence"
-			then { { time = 0, color = Color3.new(1, 1, 1) }, { time = 1, color = Color3.new(1, 1, 1) } }
-			else { { time = 0, value = 1, envelope = 0 }, { time = 1, value = 0, envelope = 0 } }
+		keypoints = { { time = 0, color = Color3.new(1, 1, 1) }, { time = 1, color = Color3.new(1, 1, 1) } }
 	end
 
 	return keypoints
@@ -231,92 +190,10 @@ local function buildValue(): any
 			time = math.max(time + MIN_GAP, math.min(keypoint.time, 1 - MIN_GAP))
 		end
 
-		if isColorKind() then
-			table.insert(points, ColorSequenceKeypoint.new(time, keypoint.color))
-		else
-			table.insert(points, NumberSequenceKeypoint.new(time, keypoint.value, keypoint.envelope or 0))
-		end
+		table.insert(points, ColorSequenceKeypoint.new(time, keypoint.color))
 	end
 
-	return if isColorKind() then ColorSequence.new(points) else NumberSequence.new(points)
-end
-
--- What the plot's height spans, and the two conversions between a value and its
--- place on it. The range is held rather than worked out from the keypoints each
--- time, because it is the author's to set: it is framed to the curve when the
--- window opens, widened to take in a value typed past an edge, and typed
--- outright into the Min and Max fields. Dragging never moves it, so the plot
--- stays still under the mouse.
-local function rangeSpan(): number
-	return math.max(state.rangeMax - state.rangeMin, RANGE_FLOOR)
-end
-
-local function valueToAlpha(value: number): number
-	return (value - state.rangeMin) / rangeSpan()
-end
-
-local function alphaToValue(alpha: number): number
-	return state.rangeMin + alpha * rangeSpan()
-end
-
--- Widen the plot to take `value` in, for a value typed into the fields: what has
--- been asked for outright is shown rather than left off the end of the plot.
--- Never narrows it, so what the author has framed stays framed. The epsilon is
--- what leaves the keypoint inside the plot rather than on its border, where half
--- its marker and one of its envelope handles would be off the end.
-local function accommodate(value: number)
-	local margin = rangeSpan() * RANGE_EPSILON
-
-	if value > state.rangeMax then
-		state.rangeMax = value + margin
-	elseif value < state.rangeMin then
-		state.rangeMin = value - margin
-	end
-end
-
--- What a curve occupies, envelopes and all, which is what the plot is framed to
--- when it opens: VFX curves are routinely well above 1 -- a Size sequence is in
--- studs -- and just as often well under it, so a fixed 0 to 1 box would show one
--- squeezed into a sliver and clip the other off the top.
-local function framedRange(keypoints): (number, number)
-	local low, high = math.huge, -math.huge
-
-	for _, keypoint in keypoints do
-		local envelope = keypoint.envelope or 0
-		low = math.min(low, keypoint.value - envelope)
-		high = math.max(high, keypoint.value + envelope)
-	end
-
-	if low > high then
-		return 0, FLAT_RANGE_SPAN
-	end
-
-	local middle = (low + high) / 2
-
-	-- Only a curve that is genuinely flat is padded, and flatness is judged
-	-- against the size of the numbers involved rather than against 1: a curve
-	-- running 0.02 to 0.11 has a real shape, and padding it out to a unit span
-	-- would squash that shape into the bottom tenth of the plot, which is the
-	-- very thing framing is for.
-	if high - low > math.max(RANGE_FLOOR, math.abs(middle) * RANGE_FLOOR) then
-		return low, high
-	end
-
-	-- A curve with no range of its own is given one to sit in the middle of, sized
-	-- to the value it holds so that dragging it moves it by an amount worth
-	-- something: a flat 240 wants a plot hundreds tall, not the unit plot that
-	-- suits a flat 1.
-	local span = math.max(FLAT_RANGE_SPAN, math.abs(middle) * 2)
-	local padded = middle - span / 2
-
-	-- A curve which never goes negative is not framed as though it might: a flat
-	-- zero reads better along the bottom of the plot than through the middle of
-	-- one that runs below it.
-	if low >= 0 and padded < 0 then
-		return 0, span
-	end
-
-	return padded, padded + span
+	return ColorSequence.new(points)
 end
 
 local function sampleColor(time: number): Color3
@@ -332,25 +209,6 @@ local function sampleColor(time: number): Color3
 	end
 
 	return keypoints[#keypoints].color
-end
-
--- The envelope the curve already has at `time`, for a keypoint being inserted
--- into a band: without this the band would pinch to nothing wherever a keypoint
--- was added, which is never what adding one was meant to do.
-local function sampleEnvelope(time: number): number
-	local keypoints = state.keypoints
-
-	for index = 1, #keypoints - 1 do
-		local left, right = keypoints[index], keypoints[index + 1]
-		if time >= left.time and time <= right.time then
-			local span = right.time - left.time
-			local alpha = if span > 0 then (time - left.time) / span else 0
-			local from, to = left.envelope or 0, right.envelope or 0
-			return from + (to - from) * alpha
-		end
-	end
-
-	return keypoints[#keypoints].envelope or 0
 end
 
 -- The picker works in HSV while the keypoint holds RGB, and the two do not
@@ -385,16 +243,14 @@ local function selectKeypoint(index: number)
 	render()
 end
 
-local function addKeypoint(time: number, value: number)
+local function addKeypoint(time: number)
 	if #state.keypoints >= MAX_KEYPOINTS then
 		return
 	end
 
 	time = math.clamp(time, MIN_GAP, 1 - MIN_GAP)
 
-	local keypoint = if isColorKind()
-		then { time = time, color = sampleColor(time) }
-		else { time = time, value = value, envelope = sampleEnvelope(time) }
+	local keypoint = { time = time, color = sampleColor(time) }
 
 	table.insert(state.keypoints, keypoint)
 	table.sort(state.keypoints, function(a, b)
@@ -424,7 +280,7 @@ end
 -- Dragging is clamped between the neighbouring keypoints so the times stay
 -- ordered, and the first and last keep their pinned times whatever the mouse
 -- does horizontally.
-local function dragTo(index: number, time: number, value: number?)
+local function dragTo(index: number, time: number)
 	local keypoints = state.keypoints
 	local keypoint = keypoints[index]
 
@@ -434,28 +290,6 @@ local function dragTo(index: number, time: number, value: number?)
 		keypoint.time = math.clamp(time, math.min(lower, upper), math.max(lower, upper))
 	end
 
-	if value ~= nil then
-		--a drag reaches as far as the plot does and no further: the range is the
-		--author's, so the value is bounded by the plot rather than the plot by
-		--the value
-		keypoint.value = math.clamp(value, state.rangeMin, state.rangeMax)
-	end
-
-	render()
-end
-
--- How far either way a keypoint's value is allowed to land at runtime. Set by
--- dragging the line above or below the keypoint to wherever the band should
--- reach, so what the mouse is holding is the edge of the band and what is stored
--- is its distance from the value.
---
--- The band is symmetrical, so the edge opposite the mouse can run off the plot
--- from a keypoint sitting near the far side of it. It is left to run off: the
--- range belongs to the author, and Min, Max or the Env field are how the rest of
--- the band is brought back into view.
-local function dragEnvelopeTo(index: number, value: number)
-	local keypoint = state.keypoints[index]
-	keypoint.envelope = math.abs(value - keypoint.value)
 	render()
 end
 
@@ -631,12 +465,11 @@ local function build()
 	ui = {}
 
 	function ui.endDrag()
-		if dragIndex == nil and envelopeIndex == nil and pickerDrag == nil then
+		if dragIndex == nil and pickerDrag == nil then
 			return
 		end
 
 		dragIndex = nil
-		envelopeIndex = nil
 		pickerDrag = nil
 
 		if dragMoved then
@@ -685,33 +518,20 @@ local function build()
 			return
 		end
 
-		if dragIndex == nil and envelopeIndex == nil then
+		if dragIndex == nil then
 			return
 		end
 
 		local size = ui.surface.AbsoluteSize
-		if size.X <= 0 or size.Y <= 0 then
+		if size.X <= 0 then
 			return
 		end
 
 		local position = surfaceLocalPosition(input)
 		local time = math.clamp(position.X / size.X, 0, 1)
-		--Held to the plot, since the mouse is tracked on the whole window and a
-		--drag carried off the top or bottom means the edge it was carried past
-		--rather than however far outside the mouse went.
-		local alpha = math.clamp(1 - position.Y / size.Y, 0, 1)
-		local value = if isColorKind() then nil else alphaToValue(alpha)
 
 		dragMoved = true
-
-		--an envelope is dragged up and down only: it belongs to a keypoint that
-		--stays where it is
-		if envelopeIndex ~= nil then
-			dragEnvelopeTo(envelopeIndex, value or 0)
-			return
-		end
-
-		dragTo(dragIndex, time, value)
+		dragTo(dragIndex, time)
 	end
 
 	function ui.onDragEnd(input: InputObject)
@@ -731,46 +551,8 @@ local function build()
 	local title = makeLabel(state.title, false)
 	title.Font = Enum.Font.SourceSansBold
 	title.Position = UDim2.fromOffset(PADDING, PADDING)
+	title.Size = UDim2.new(1, -PADDING * 2, 0, TITLE_HEIGHT)
 	title.Parent = root
-
-	-- The plot's own range, which says nothing about any one keypoint and so sits
-	-- up on the title's line rather than down among the fields that do. Laid out
-	-- from the right-hand edge inwards, with the title given whatever is left.
-	local titleRoom = 0
-
-	if isSequenceKind() and not isColorKind() then
-		local function placeFromRight(instance: GuiObject, width: number)
-			instance.AnchorPoint = Vector2.new(1, 0)
-			instance.Position = UDim2.new(1, -(PADDING + titleRoom), 0, PADDING)
-			instance.Size = UDim2.fromOffset(width, ROW_HEIGHT - 4)
-			instance.Parent = root
-			titleRoom += width
-		end
-
-		local function placeRangeBox(): TextBox
-			local box = makeTextBox(RANGE_BOX_WIDTH, 0)
-			placeFromRight(box, RANGE_BOX_WIDTH)
-			titleRoom += FIELD_GAP
-			return box
-		end
-
-		local function placeRangeLabel(text: string)
-			local label = makeLabel(text, true)
-			label.TextXAlignment = Enum.TextXAlignment.Right
-			placeFromRight(label, RANGE_LABEL_WIDTH)
-			titleRoom += LABEL_GAP
-		end
-
-		--right to left, so they read "Min [ ] Max [ ]" left to right
-		ui.maxBox = placeRangeBox()
-		placeRangeLabel("Max")
-		ui.minBox = placeRangeBox()
-		placeRangeLabel("Min")
-
-		titleRoom += FIELD_GAP
-	end
-
-	title.Size = UDim2.new(1, -(PADDING * 2 + titleRoom), 0, TITLE_HEIGHT)
 
 	local bottomStack = PADDING + HINT_HEIGHT + 4 + ROW_HEIGHT + PADDING
 
@@ -779,58 +561,34 @@ local function build()
 	local pickerTop = SURFACE_TOP
 
 	if isSequenceKind() then
-		-- The colour editor is a gradient with its keypoints on a strip below
-		-- it, the number editor a plot with the keypoints on it. Both drag the
-		-- same way, so only the surface differs.
+		-- A colour sequence is a gradient with its keypoints on a strip below it.
 		local surface = Instance.new("Frame")
 		surface.Position = UDim2.fromOffset(PADDING, SURFACE_TOP)
-		surface.BackgroundColor3 = color(Enum.StudioStyleGuideColor.InputFieldBackground)
+		surface.Size = UDim2.new(1, -PADDING * 2, 0, GRADIENT_HEIGHT)
 		surface.BorderColor3 = color(Enum.StudioStyleGuideColor.Border)
+		-- A UIGradient multiplies the frame's own colour rather than replacing
+		-- it, so anything it is laid over has to be white or the whole ramp
+		-- comes out dimmed by whatever the theme painted underneath.
+		surface.BackgroundColor3 = Color3.new(1, 1, 1)
 		surface.Parent = root
 		ui.surface = surface
 
-		if isColorKind() then
-			surface.Size = UDim2.new(1, -PADDING * 2, 0, GRADIENT_HEIGHT)
-			-- A UIGradient multiplies the frame's own colour rather than
-			-- replacing it, so anything it is laid over has to be white or the
-			-- whole ramp comes out dimmed by whatever the theme painted
-			-- underneath.
-			surface.BackgroundColor3 = Color3.new(1, 1, 1)
+		local gradient = Instance.new("UIGradient")
+		gradient.Parent = surface
+		ui.gradient = gradient
 
-			local gradient = Instance.new("UIGradient")
-			gradient.Parent = surface
-			ui.gradient = gradient
-
-			local strip = Instance.new("Frame")
-			strip.Position = UDim2.fromOffset(PADDING, SURFACE_TOP + GRADIENT_HEIGHT)
-			strip.Size = UDim2.new(1, -PADDING * 2, 0, STRIP_HEIGHT)
-			strip.BackgroundTransparency = 1
-			strip.Parent = root
-			ui.markers = strip
-
-			pickerTop = SURFACE_TOP + GRADIENT_HEIGHT + STRIP_HEIGHT + PADDING
-		else
-			surface.Size = UDim2.new(1, -PADDING * 2, 1, -(SURFACE_TOP + bottomStack))
-			ui.markers = surface
-		end
-
-		-- The curve is redrawn from scratch every render; the keypoint buttons
-		-- are not, so they live alongside it rather than among it.
-		local curve = Instance.new("Frame")
-		curve.Size = UDim2.fromScale(1, 1)
-		curve.BackgroundTransparency = 1
-		curve.ZIndex = 1
-		curve.Parent = ui.markers
-		ui.curve = curve
+		local strip = Instance.new("Frame")
+		strip.Position = UDim2.fromOffset(PADDING, SURFACE_TOP + GRADIENT_HEIGHT)
+		strip.Size = UDim2.new(1, -PADDING * 2, 0, STRIP_HEIGHT)
+		strip.BackgroundTransparency = 1
+		strip.Parent = root
+		ui.markers = strip
 		ui.markerButtons = {}
-		--kept by which side of the value they sit on rather than in a list, since
-		--there is one above and one below and they are reused like the markers
-		ui.envelopeHandles = {}
+
+		pickerTop = SURFACE_TOP + GRADIENT_HEIGHT + STRIP_HEIGHT + PADDING
 	end
 
-	if isColorKind() then
-		buildPicker(root, pickerTop, bottomStack)
-	end
+	buildPicker(root, pickerTop, bottomStack)
 
 	local fields = Instance.new("Frame")
 	fields.Position = UDim2.new(0, PADDING, 1, -(PADDING + HINT_HEIGHT + 4 + ROW_HEIGHT))
@@ -839,8 +597,7 @@ local function build()
 	fields.Parent = root
 
 	-- The row is filled left to right rather than at written-out offsets, because
-	-- what goes in it varies: a number's keypoint has a time, a value and an
-	-- envelope, a colour's has a time and a colour, and a lone colour has only the
+	-- a colour sequence has a time and a colour, and a lone colour has only the
 	-- colour. Each piece takes the width it needs from where the last one ended.
 	local fieldLeft = 0
 
@@ -864,23 +621,15 @@ local function build()
 		ui.timeBox = placeBox(48)
 	end
 
-	placeLabel(if isColorKind() then "Color" else "Value", 34)
-	ui.valueBox = placeBox(if isColorKind() then 72 else 48)
+	placeLabel("Color", 34)
+	ui.valueBox = placeBox(72)
 
-	if isColorKind() then
-		local swatch = Instance.new("Frame")
-		swatch.Position = UDim2.fromOffset(fieldLeft, 2)
-		swatch.Size = UDim2.fromOffset(ROW_HEIGHT - 4, ROW_HEIGHT - 4)
-		swatch.BorderColor3 = color(Enum.StudioStyleGuideColor.Border)
-		swatch.Parent = fields
-		ui.swatch = swatch
-		fieldLeft += ROW_HEIGHT - 4 + FIELD_GAP
-	else
-		--How far either way the value may land, which is the one thing here that
-		--is a property of the curve rather than of the keypoint's place on it.
-		placeLabel("Env", 26)
-		ui.envelopeBox = placeBox(48)
-	end
+	local swatch = Instance.new("Frame")
+	swatch.Position = UDim2.fromOffset(fieldLeft, 2)
+	swatch.Size = UDim2.fromOffset(ROW_HEIGHT - 4, ROW_HEIGHT - 4)
+	swatch.BorderColor3 = color(Enum.StudioStyleGuideColor.Border)
+	swatch.Parent = fields
+	ui.swatch = swatch
 
 	if isSequenceKind() then
 		ui.removeButton = makeButton("Remove", REMOVE_WIDTH)
@@ -889,12 +638,9 @@ local function build()
 		ui.removeButton.Parent = fields
 	end
 
-	local hintText = "Click to add a keypoint, right-click one to remove it. Drag a handle to vary its value."
-	if not isSequenceKind() then
-		hintText = "Drag the square and the hue bar, or type a hex colour."
-	elseif isColorKind() then
-		hintText = "Click the gradient to add a keypoint, right-click one to remove it."
-	end
+	local hintText = if isSequenceKind()
+		then "Click the gradient to add a keypoint, right-click one to remove it."
+		else "Drag the square and the hue bar, or type a hex colour."
 
 	local hint = makeLabel(hintText, true)
 	hint.Position = UDim2.new(0, PADDING, 1, -(PADDING + HINT_HEIGHT))
@@ -905,7 +651,7 @@ local function build()
 		ui.timeBox.FocusLost:Connect(function()
 			local time = tonumber(ui.timeBox.Text)
 			if time ~= nil then
-				dragTo(state.selected, math.clamp(time, 0, 1), nil)
+				dragTo(state.selected, math.clamp(time, 0, 1))
 				commit()
 			else
 				render()
@@ -917,79 +663,12 @@ local function build()
 		end)
 	end
 
-	if ui.envelopeBox ~= nil then
-		ui.envelopeBox.FocusLost:Connect(function()
-			local parsed = tonumber(ui.envelopeBox.Text)
-			if parsed ~= nil then
-				--an envelope is a distance either way, so it has no sign
-				local keypoint = state.keypoints[state.selected]
-				keypoint.envelope = math.max(parsed, 0)
-				--a band typed wider than the plot brings the plot with it, rather
-				--than being drawn off the end of it
-				accommodate(keypoint.value + keypoint.envelope)
-				accommodate(keypoint.value - keypoint.envelope)
-				commit()
-				return
-			end
-
-			render()
-		end)
-	end
-
-	if ui.minBox ~= nil then
-		-- The range is what the plot shows, not what the curve is, so setting it
-		-- redraws and nothing more: no write to the instance, and no entry on the
-		-- undo stack for having looked at something more closely.
-		local function commitRange(low: number, high: number)
-			if high < low then
-				low, high = high, low
-			end
-
-			state.rangeMin = low
-			state.rangeMax = math.max(high, low + RANGE_FLOOR)
-			render()
-		end
-
-		ui.minBox.FocusLost:Connect(function()
-			local parsed = tonumber(ui.minBox.Text)
-			if parsed ~= nil then
-				commitRange(parsed, state.rangeMax)
-			else
-				render()
-			end
-		end)
-
-		ui.maxBox.FocusLost:Connect(function()
-			local parsed = tonumber(ui.maxBox.Text)
-			if parsed ~= nil then
-				commitRange(state.rangeMin, parsed)
-			else
-				render()
-			end
-		end)
-	end
-
 	ui.valueBox.FocusLost:Connect(function()
-		local keypoint = state.keypoints[state.selected]
-
-		if isColorKind() then
-			local parsed = fromHex(ui.valueBox.Text)
-			if parsed ~= nil then
-				keypoint.color = parsed
-				commit()
-				return
-			end
-		else
-			local parsed = tonumber(ui.valueBox.Text)
-			if parsed ~= nil then
-				keypoint.value = math.max(parsed, 0)
-				--typed past the edge of the plot brings the plot with it, so a
-				--keypoint never goes missing for having been given an exact value
-				accommodate(keypoint.value + (keypoint.envelope or 0))
-				accommodate(keypoint.value - (keypoint.envelope or 0))
-				commit()
-				return
-			end
+		local parsed = fromHex(ui.valueBox.Text)
+		if parsed ~= nil then
+			state.keypoints[state.selected].color = parsed
+			commit()
+			return
 		end
 
 		render()
@@ -1011,11 +690,11 @@ local function build()
 				return
 			end
 
-			addKeypoint(position.X / size.X, alphaToValue(1 - position.Y / size.Y))
+			addKeypoint(position.X / size.X)
 		end)
 
-		-- The curve between the keypoints is drawn in pixels, so it has to be
-		-- drawn again whenever the surface it spans changes size.
+		-- A resize re-runs the render so the strip and its markers are laid out
+		-- against the surface's new size.
 		ui.surface:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
 			if state ~= nil then
 				render()
@@ -1040,8 +719,6 @@ local function createMarker(index: number): TextButton
 	marker.Size = UDim2.fromOffset(MARKER_SIZE, MARKER_SIZE)
 	marker.Text = ""
 	marker.AutoButtonColor = false
-	--above the envelope handles, so that the keypoint takes the press if the two
-	--are ever drawn over one another
 	marker.ZIndex = 3
 
 	marker.InputBegan:Connect(function(input)
@@ -1066,138 +743,9 @@ local function createMarker(index: number): TextButton
 	return marker
 end
 
--- A handle stands for one edge of one keypoint's envelope: `side` is 1 for the
--- one above the value and -1 for the one below. Dragging either sets the same
--- envelope, since the band is symmetrical.
---
--- Anchored at whichever end of itself is nearest the keypoint, so that it is
--- placed by the gap it keeps from the keypoint and grows away from it as the
--- envelope widens.
-local function createEnvelopeHandle(side: number): TextButton
-	local handle = Instance.new("TextButton")
-	handle.Name = if side > 0 then "EnvelopeTop" else "EnvelopeBottom"
-	handle.AnchorPoint = Vector2.new(0.5, if side > 0 then 1 else 0)
-	handle.Text = ""
-	handle.AutoButtonColor = false
-	handle.BorderSizePixel = 0
-	handle.ZIndex = 2
-	handle.Visible = false
-
-	handle.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			envelopeIndex = state.selected
-			dragMoved = false
-		end
-	end)
-
-	handle.InputChanged:Connect(function(input)
-		ui.onDragMove(input)
-	end)
-
-	handle.InputEnded:Connect(function(input)
-		ui.onDragEnd(input)
-	end)
-
-	handle.Parent = ui.markers
-	return handle
-end
-
 local function renderMarkers()
 	local keypoints = state.keypoints
 	local markers = ui.markerButtons
-	local size = ui.surface.AbsoluteSize
-
-	for _, segment in ui.curve:GetChildren() do
-		segment:Destroy()
-	end
-
-	-- A line between two points on the plot, drawn as a thin rotated frame, which
-	-- is why this needs pixel positions and why the render re-runs when the
-	-- surface resizes.
-	local function drawLine(x1: number, y1: number, x2: number, y2: number, thickness: number, faded: number)
-		local dx, dy = x2 - x1, y2 - y1
-
-		local segment = Instance.new("Frame")
-		segment.AnchorPoint = Vector2.new(0.5, 0.5)
-		segment.Position = UDim2.fromOffset((x1 + x2) * 0.5, (y1 + y2) * 0.5)
-		segment.Size = UDim2.fromOffset(math.sqrt(dx * dx + dy * dy), thickness)
-		segment.Rotation = math.deg(math.atan2(dy, dx))
-		segment.BackgroundColor3 = color(Enum.StudioStyleGuideColor.DialogMainButton)
-		segment.BackgroundTransparency = faded
-		segment.BorderSizePixel = 0
-		segment.Parent = ui.curve
-	end
-
-	if not isColorKind() and size.X > 0 and size.Y > 0 then
-		local function plotY(value: number): number
-			return (1 - valueToAlpha(value)) * size.Y
-		end
-
-		for index = 1, #keypoints - 1 do
-			local left, right = keypoints[index], keypoints[index + 1]
-			local x1, x2 = left.time * size.X, right.time * size.X
-			local leftEnvelope, rightEnvelope = left.envelope or 0, right.envelope or 0
-
-			-- The envelope is the range a value may actually land in, so it is
-			-- drawn as the two edges of a band around the curve. Studio shades the
-			-- band in; a UI frame cannot be a trapezoid, so the edges carry it
-			-- here, dimmed so they read as the bounds rather than as more curves.
-			if leftEnvelope > 0 or rightEnvelope > 0 then
-				for _, side in { 1, -1 } do
-					drawLine(
-						x1,
-						plotY(left.value + side * leftEnvelope),
-						x2,
-						plotY(right.value + side * rightEnvelope),
-						1,
-						ENVELOPE_FADE
-					)
-				end
-			end
-
-			drawLine(x1, plotY(left.value), x2, plotY(right.value), 2, 0)
-		end
-
-		-- Whichever keypoint is selected gets the handles, so that a curve with an
-		-- envelope on every keypoint is not buried under forty of them.
-		local selected = keypoints[state.selected]
-		local envelope = selected.envelope or 0
-		local originX, originY = selected.time * size.X, plotY(selected.value)
-
-		for _, side in { 1, -1 } do
-			local handle = ui.envelopeHandles[side]
-			if handle == nil then
-				handle = createEnvelopeHandle(side)
-				ui.envelopeHandles[side] = handle
-			end
-
-			--Where the handle starts, which is clear of the keypoint whatever the
-			--envelope is doing: that gap is the whole reason a press can only ever
-			--mean one of the two.
-			local near = originY - side * ENVELOPE_HANDLE_CLEARANCE
-			--how much of the plot is left between there and the edge it grows
-			--towards, so a whisker is never drawn outside the plot
-			local room = if side > 0 then near else size.Y - near
-
-			--The rest of the way to the edge of the band, once the gap has been
-			--taken off, and never so short that there is nothing to aim at. A
-			--keypoint hard against the top or bottom of the plot has no room for
-			--the handle on that side, which is also the side its envelope has
-			--nowhere to reach into; the other one sets the same envelope.
-			local reach = math.abs(plotY(selected.value + side * envelope) - originY)
-			local length = math.clamp(
-				math.max(reach - ENVELOPE_HANDLE_CLEARANCE, ENVELOPE_HANDLE_MIN_LENGTH),
-				0,
-				math.max(room, 0)
-			)
-
-			handle.Visible = length > 0
-			handle.Size = UDim2.fromOffset(ENVELOPE_HANDLE_WIDTH, length)
-			handle.Position = UDim2.fromOffset(originX, near)
-			handle.BackgroundColor3 = color(Enum.StudioStyleGuideColor.DialogMainButton)
-			handle.BackgroundTransparency = if envelope > 0 then 0 else ENVELOPE_FADE
-		end
-	end
 
 	-- Reused rather than rebuilt: destroying the button under the cursor part
 	-- way through a drag takes its input connections with it, and the release
@@ -1214,16 +762,8 @@ local function renderMarkers()
 			markers[index] = marker
 		end
 
-		if isColorKind() then
-			marker.Position = UDim2.fromScale(keypoint.time, 0.5)
-			marker.BackgroundColor3 = keypoint.color
-		else
-			marker.Position = UDim2.fromScale(keypoint.time, 1 - valueToAlpha(keypoint.value))
-			marker.BackgroundColor3 = color(
-				Enum.StudioStyleGuideColor.DialogMainButton,
-				if index == state.selected then Enum.StudioStyleGuideModifier.Selected else nil
-			)
-		end
+		marker.Position = UDim2.fromScale(keypoint.time, 0.5)
+		marker.BackgroundColor3 = keypoint.color
 
 		local isSelected = index == state.selected
 		marker.BorderSizePixel = if isSelected then 2 else 1
@@ -1240,32 +780,25 @@ render = function()
 	state.selected = math.clamp(state.selected, 1, #state.keypoints)
 	local keypoint = state.keypoints[state.selected]
 
-	if isColorKind() then
-		syncPicker()
+	syncPicker()
 
-		if isSequenceKind() then
-			ui.gradient.Color = buildValue()
-		end
-
-		ui.swatch.BackgroundColor3 = keypoint.color
-		ui.valueBox.Text = "#" .. toHex(keypoint.color)
-
-		local pureHue = Color3.fromHSV(state.hue, 1, 1)
-
-		ui.plane.BackgroundColor3 = pureHue
-		ui.planeCursor.Position = UDim2.fromScale(state.sat, 1 - state.val)
-		--the colour in hand, so the cursor reads as the swatch it is standing on
-		ui.planeCursorFill.BackgroundColor3 = keypoint.color
-
-		ui.hueCursor.Position = UDim2.fromScale(0.5, state.hue)
-		--the hue alone, which is what this bar picks rather than the whole colour
-		ui.hueCursorFill.BackgroundColor3 = pureHue
-	else
-		ui.valueBox.Text = string.format("%g", keypoint.value)
-		ui.envelopeBox.Text = string.format("%g", keypoint.envelope or 0)
-		ui.minBox.Text = string.format("%g", state.rangeMin)
-		ui.maxBox.Text = string.format("%g", state.rangeMax)
+	if isSequenceKind() then
+		ui.gradient.Color = buildValue()
 	end
+
+	ui.swatch.BackgroundColor3 = keypoint.color
+	ui.valueBox.Text = "#" .. toHex(keypoint.color)
+
+	local pureHue = Color3.fromHSV(state.hue, 1, 1)
+
+	ui.plane.BackgroundColor3 = pureHue
+	ui.planeCursor.Position = UDim2.fromScale(state.sat, 1 - state.val)
+	--the colour in hand, so the cursor reads as the swatch it is standing on
+	ui.planeCursorFill.BackgroundColor3 = keypoint.color
+
+	ui.hueCursor.Position = UDim2.fromScale(0.5, state.hue)
+	--the hue alone, which is what this bar picks rather than the whole colour
+	ui.hueCursorFill.BackgroundColor3 = pureHue
 
 	--the rest of the window is the keypoints and what can be done to them, none
 	--of which a lone colour has
@@ -1291,14 +824,891 @@ render = function()
 	renderMarkers()
 end
 
+-- Number sequences ----------------------------------------------------------
+--
+-- Drawn from VFXSequenceModel. One detector on the plot hit-tests keypoints and
+-- envelope handles, so a redraw in the middle of a drag cannot drop the release.
+-- The gutter handles scale the curve and are not on that list: they sit beside
+-- the plot, where they cannot cover a keypoint.
+
+local NUMBER_GAP = 4
+local NUMBER_ROW = 18
+local NUMBER_HINT_HEIGHT = 28
+local NUMBER_REMOVE_WIDTH = 60
+local NUMBER_MARKER = 10
+local ENVELOPE_HANDLE_WIDTH = 5
+local ENVELOPE_HANDLE_MIN_LENGTH = 12
+local ENVELOPE_HANDLE_CLEARANCE = NUMBER_MARKER // 2 + 4
+local ENVELOPE_FADE = 0.55
+local SCALE_GUTTER_WIDTH = 14
+local GRID = 20
+local SCALE_HANDLE_HEIGHT = 8
+local GUTTER_GAP = 8
+local SIDE_PAD = 10
+local FILL_STEP = 2
+local FIELD_WIDTH = 56
+local NUMBER_HINT = "Click the plot to add a keypoint, right-click one to remove it (or reset an end keypoint to its default). "
+	.. "Drag the gutter handles to scale; hold Shift to scale from the midpoint. Scroll to zoom, middle-drag to pan."
+
+local numberUi = nil
+local numberUnsub = nil
+local session = {
+	model = nil,
+	surface = nil,
+	targets = {},
+	cleanups = {},
+	gesture = { moved = false, kind = nil :: string?, index = 0 },
+	pan = { active = false, startY = 0, startMin = 0, startMax = 0 },
+}
+
+local renderNumber
+
+local function track(cleanup: () -> ())
+	table.insert(session.cleanups, cleanup)
+end
+
+local function destroyNumberUi()
+	--Drop the references before destroying the frames. Destroying the root fires
+	--AbsoluteSize, and a render that still pointed at the old frames would run
+	--against instances that were already going away.
+	local root = if numberUi ~= nil then numberUi.root else nil
+	for _, cleanup in session.cleanups do
+		cleanup()
+	end
+	table.clear(session.cleanups)
+	session.surface = nil
+	table.clear(session.targets)
+	numberUi = nil
+	if root ~= nil then
+		root:Destroy()
+	end
+end
+
+local function closeNumberView()
+	session.pan.active = false
+	if numberUnsub ~= nil then
+		numberUnsub()
+		numberUnsub = nil
+	end
+	session.model = nil
+	session.gesture.kind = nil
+	destroyNumberUi()
+end
+
+local function closeColorView()
+	dragIndex = nil
+	pickerDrag = nil
+	dragMoved = false
+	state = nil
+	if ui ~= nil and ui.root ~= nil then
+		ui.root:Destroy()
+	end
+	ui = nil
+end
+
+--Where a screen point lands on the plot, as 0-1 across and up it. Not clamped,
+--so a drag carried past an edge can be held to it by the caller.
+local function plotPoint(x: number, y: number): (number?, number?)
+	local surface = session.surface
+	if surface == nil then
+		return nil, nil
+	end
+	local extent = surface.AbsoluteSize
+	if extent.X <= 0 or extent.Y <= 0 then
+		return nil, nil
+	end
+	local origin = surface.AbsolutePosition
+	return (x - origin.X) / extent.X, 1 - (y - origin.Y) / extent.Y
+end
+
+local function findHit(mouseX: number, mouseY: number)
+	local surface = session.surface
+	if surface == nil then
+		return nil
+	end
+	local point = Vector2.new(mouseX, mouseY) - surface.AbsolutePosition
+	local best = nil
+	for _, target in session.targets do
+		local rect = target.rect
+		if point.X >= rect.Min.X and point.X <= rect.Max.X and point.Y >= rect.Min.Y and point.Y <= rect.Max.Y then
+			if best == nil or target.priority > best.priority then
+				best = target
+			end
+		end
+	end
+	return best
+end
+
+local function showText(box: TextBox, value: number)
+	if not box:IsFocused() then
+		box.Text = NumberMath.format(value)
+	end
+end
+
+--A label and a number box. Drag the hotspot on the box's left edge to scrub,
+--or click the rest of the box to type. `commitOnScrubEnd` writes the sequence
+--when a scrub finishes; the range fields leave it false, because the range is
+--only the view.
+local function makeScrubField(
+	parent: Instance,
+	layoutOrder: number,
+	labelText: string,
+	getValue: () -> number,
+	getStep: () -> number,
+	onCommit: (number) -> (),
+	onScrub: (number) -> (),
+	commitOnScrubEnd: boolean
+): (TextBox, Frame, Frame)
+	local holder = Instance.new("Frame")
+	holder.AutomaticSize = Enum.AutomaticSize.X
+	holder.BackgroundTransparency = 1
+	holder.BorderSizePixel = 0
+	holder.LayoutOrder = layoutOrder
+	holder.Size = UDim2.fromOffset(0, NUMBER_ROW)
+	holder.Parent = parent
+
+	local layout = Instance.new("UIListLayout")
+	layout.FillDirection = Enum.FillDirection.Horizontal
+	layout.Padding = UDim.new(0, 2)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.VerticalAlignment = Enum.VerticalAlignment.Center
+	layout.Parent = holder
+
+	local label = Instance.new("TextLabel")
+	label.AutomaticSize = Enum.AutomaticSize.X
+	label.BackgroundTransparency = 1
+	label.BorderSizePixel = 0
+	label.Font = Enum.Font.SourceSans
+	label.LayoutOrder = 1
+	label.Size = UDim2.fromOffset(0, NUMBER_ROW)
+	label.Text = labelText
+	label.TextColor3 = color(Enum.StudioStyleGuideColor.DimmedText)
+	label.TextSize = 14
+	label.Parent = holder
+
+	local field = Instance.new("Frame")
+	field.BackgroundColor3 = color(Enum.StudioStyleGuideColor.InputFieldBackground)
+	field.BorderColor3 = color(Enum.StudioStyleGuideColor.InputFieldBorder)
+	field.BorderSizePixel = 1
+	field.LayoutOrder = 2
+	field.Size = UDim2.fromOffset(FIELD_WIDTH, NUMBER_ROW)
+	field.Parent = holder
+
+	local box = Instance.new("TextBox")
+	box.BackgroundTransparency = 1
+	box.BorderSizePixel = 0
+	box.ClearTextOnFocus = false
+	box.Font = Enum.Font.SourceSans
+	box.Size = UDim2.fromScale(1, 1)
+	box.Text = "0"
+	box.TextColor3 = color(Enum.StudioStyleGuideColor.MainText)
+	box.TextSize = 14
+	box.TextXAlignment = Enum.TextXAlignment.Right
+	box.Parent = field
+
+	local padding = Instance.new("UIPadding")
+	padding.PaddingLeft = UDim.new(0, 10)
+	padding.PaddingRight = UDim.new(0, 4)
+	padding.Parent = box
+
+	local hotspot = Instance.new("Frame")
+	hotspot.Active = true
+	hotspot.AnchorPoint = Vector2.new(0.5, 0.5)
+	hotspot.BackgroundTransparency = 1
+	hotspot.BorderSizePixel = 0
+	hotspot.Position = UDim2.new(0, 4, 0.5, 0)
+	hotspot.Size = UDim2.new(0, 8, 1, 0)
+	hotspot.ZIndex = 5
+	hotspot.Parent = field
+
+	local mark = Instance.new("Frame")
+	mark.Name = "Mark"
+	mark.BackgroundColor3 = color(Enum.StudioStyleGuideColor.DialogMainButton)
+	mark.BackgroundTransparency = 0.55
+	mark.BorderSizePixel = 0
+	mark.Size = UDim2.fromScale(1, 1)
+	mark.Visible = false
+	mark.Parent = hotspot
+
+	hotspot.MouseEnter:Connect(function()
+		mark.Visible = hotspot.Active
+	end)
+	hotspot.MouseLeave:Connect(function()
+		mark.Visible = false
+	end)
+
+	local gesture = { start = 0, step = 1, last = 0, moved = false }
+	track(Scrub.attach(hotspot, {
+		plugin = hostPlugin,
+		onStart = function()
+			gesture.moved = false
+			if not hotspot.Active or session.model == nil then
+				return
+			end
+			local current = getValue()
+			gesture.start = current
+			gesture.step = getStep()
+			gesture.last = current
+		end,
+		onMove = function(mouseX, _mouseY, startX)
+			if not hotspot.Active or session.model == nil then
+				return
+			end
+			local nextValue = NumberMath.thousandths(gesture.start + Scrub.scrubSteps(startX, mouseX) * gesture.step)
+			if nextValue ~= gesture.last then
+				gesture.last = nextValue
+				gesture.moved = true
+				onScrub(nextValue)
+			end
+		end,
+		onEnd = function()
+			if gesture.moved and commitOnScrubEnd and hotspot.Active and session.model ~= nil then
+				session.model:commit()
+			end
+			gesture.moved = false
+		end,
+	}))
+
+	box.FocusLost:Connect(function()
+		local parsed = tonumber(box.Text)
+		if parsed ~= nil and session.model ~= nil then
+			local rounded = NumberMath.thousandths(parsed)
+			if rounded ~= NumberMath.thousandths(getValue()) then
+				onCommit(rounded)
+			end
+		end
+		if session.model ~= nil then
+			renderNumber()
+		end
+	end)
+
+	return box, hotspot, mark
+end
+
+local function buildNumberUi()
+	local root = Instance.new("Frame")
+	root.Name = "NumberSequence"
+	root.Active = true
+	root.BackgroundColor3 = color(Enum.StudioStyleGuideColor.MainBackground)
+	root.BorderSizePixel = 0
+	root.Size = UDim2.fromScale(1, 1)
+	root.Parent = widget
+
+	local padding = Instance.new("UIPadding")
+	padding.PaddingTop = UDim.new(0, NUMBER_GAP)
+	padding.PaddingBottom = UDim.new(0, NUMBER_GAP)
+	padding.PaddingLeft = UDim.new(0, SIDE_PAD)
+	padding.PaddingRight = UDim.new(0, SIDE_PAD)
+	padding.Parent = root
+
+	local range = Instance.new("Frame")
+	range.BackgroundTransparency = 1
+	range.BorderSizePixel = 0
+	range.Size = UDim2.new(1, 0, 0, NUMBER_ROW)
+	range.Parent = root
+
+	local rangeLayout = Instance.new("UIListLayout")
+	rangeLayout.FillDirection = Enum.FillDirection.Horizontal
+	rangeLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	rangeLayout.Padding = UDim.new(0, 6)
+	rangeLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	rangeLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+	rangeLayout.Parent = range
+
+	local plot = Instance.new("Frame")
+	plot.BackgroundTransparency = 1
+	plot.BorderSizePixel = 0
+	plot.Position = UDim2.fromOffset(0, NUMBER_ROW + NUMBER_GAP)
+	plot.Size = UDim2.new(1, 0, 1, -(NUMBER_ROW + NUMBER_GAP) * 2 - NUMBER_HINT_HEIGHT)
+	plot.Parent = root
+
+	local gutter = Instance.new("Frame")
+	gutter.Active = false
+	gutter.BackgroundTransparency = 1
+	gutter.BorderSizePixel = 0
+	gutter.Size = UDim2.new(0, SCALE_GUTTER_WIDTH, 1, 0)
+	gutter.Parent = plot
+
+	local surface = Instance.new("Frame")
+	surface.Active = true
+	surface.BackgroundColor3 = color(Enum.StudioStyleGuideColor.InputFieldBackground)
+	surface.BorderSizePixel = 0
+	surface.ClipsDescendants = false
+	surface.Position = UDim2.fromOffset(SCALE_GUTTER_WIDTH + GUTTER_GAP, 0)
+	surface.Size = UDim2.new(1, -(SCALE_GUTTER_WIDTH + GUTTER_GAP * 2), 1, 0)
+	surface.Parent = plot
+	session.surface = surface
+
+	local drawing = Instance.new("Frame")
+	drawing.Active = false
+	drawing.BackgroundTransparency = 1
+	drawing.BorderSizePixel = 0
+	drawing.Size = UDim2.fromScale(1, 1)
+	drawing.ZIndex = 1
+	drawing.Parent = surface
+
+	local function scaleHandle(isTop: boolean): Frame
+		local handle = Instance.new("Frame")
+		handle.Name = if isTop then "ScaleTop" else "ScaleBottom"
+		handle.Active = true
+		handle.AnchorPoint = Vector2.new(0.5, 0.5)
+		handle.BackgroundColor3 = color(Enum.StudioStyleGuideColor.DialogMainButton)
+		handle.BorderSizePixel = 0
+		handle.Size = UDim2.new(1, 0, 0, SCALE_HANDLE_HEIGHT)
+		handle.ZIndex = 4
+		handle.Parent = gutter
+
+		local moved = false
+		local snapshot = nil
+		track(Scrub.attach(handle, {
+			plugin = hostPlugin,
+			onStart = function()
+				moved = false
+				snapshot = nil
+				if session.model == nil then
+					return
+				end
+				snapshot = session.model:beginScale(isTop, Scrub.isShiftHeld())
+			end,
+			onMove = function(mouseX, mouseY)
+				if snapshot == nil or session.model == nil then
+					return
+				end
+				moved = true
+				local _, alpha = plotPoint(mouseX, mouseY)
+				if alpha ~= nil then
+					session.model:applyScale(snapshot, session.model:alphaToValue(alpha))
+				end
+			end,
+			onEnd = function()
+				local didMove = moved
+				snapshot = nil
+				moved = false
+				if session.model ~= nil then
+					session.model:finishScale(didMove)
+				end
+			end,
+		}))
+
+		return handle
+	end
+
+	local fields = Instance.new("Frame")
+	fields.AnchorPoint = Vector2.new(0, 1)
+	fields.BackgroundTransparency = 1
+	fields.BorderSizePixel = 0
+	fields.Position = UDim2.new(0, 0, 1, -NUMBER_HINT_HEIGHT)
+	fields.Size = UDim2.new(1, 0, 0, NUMBER_ROW)
+	fields.Parent = root
+
+	local keypointRow = Instance.new("Frame")
+	keypointRow.BackgroundTransparency = 1
+	keypointRow.BorderSizePixel = 0
+	keypointRow.ClipsDescendants = true
+	keypointRow.Size = UDim2.new(1, -(NUMBER_REMOVE_WIDTH + NUMBER_GAP), 1, 0)
+	keypointRow.Parent = fields
+
+	local rowLayout = Instance.new("UIListLayout")
+	rowLayout.FillDirection = Enum.FillDirection.Horizontal
+	rowLayout.Padding = UDim.new(0, 6)
+	rowLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	rowLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+	rowLayout.Parent = keypointRow
+
+	local function step()
+		return if session.model ~= nil then session.model:step() else 1
+	end
+
+	local minBox = makeScrubField(range, 1, "Min", function()
+		return session.model.rangeMin
+	end, step, function(value)
+		session.model:setRange(value, session.model.rangeMax)
+	end, function(value)
+		session.model:scrubRangeMin(value)
+	end, false)
+
+	local maxBox = makeScrubField(range, 2, "Max", function()
+		return session.model.rangeMax
+	end, step, function(value)
+		session.model:setRange(session.model.rangeMin, value)
+	end, function(value)
+		session.model:scrubRangeMax(value)
+	end, false)
+
+	local timeBox, timeHotspot, timeMark = makeScrubField(keypointRow, 1, "Time", function()
+		return session.model:selectedKeypoint().time
+	end, function()
+		return SequenceModel.TIME_STEP
+	end, function(value)
+		session.model:setTime(value, true)
+	end, function(value)
+		session.model:setTime(value, false)
+	end, true)
+
+	local valueBox = makeScrubField(keypointRow, 2, "Value", function()
+		return session.model:selectedKeypoint().value
+	end, step, function(value)
+		session.model:setValue(value, true)
+	end, function(value)
+		session.model:setValue(value, false)
+	end, true)
+
+	local envelopeBox = makeScrubField(keypointRow, 3, "Env", function()
+		return session.model:selectedKeypoint().envelope
+	end, step, function(value)
+		session.model:setEnvelope(value, true)
+	end, function(value)
+		session.model:setEnvelope(value, false)
+	end, true)
+
+	local removeButton = Instance.new("TextButton")
+	removeButton.AnchorPoint = Vector2.new(1, 0)
+	removeButton.AutoButtonColor = true
+	removeButton.BackgroundColor3 = color(Enum.StudioStyleGuideColor.Button)
+	removeButton.BorderSizePixel = 0
+	removeButton.Font = Enum.Font.SourceSans
+	removeButton.Position = UDim2.fromScale(1, 0)
+	removeButton.Size = UDim2.fromOffset(NUMBER_REMOVE_WIDTH, NUMBER_ROW)
+	removeButton.Text = "Remove"
+	removeButton.TextColor3 = color(Enum.StudioStyleGuideColor.ButtonText)
+	removeButton.TextSize = 14
+	removeButton.Parent = fields
+	removeButton.Activated:Connect(function()
+		if session.model ~= nil then
+			session.model:removeKeypoint(session.model.selected)
+		end
+	end)
+
+	local hint = Instance.new("TextLabel")
+	hint.AnchorPoint = Vector2.new(0, 1)
+	hint.BackgroundTransparency = 1
+	hint.Font = Enum.Font.SourceSans
+	hint.Position = UDim2.fromScale(0, 1)
+	hint.Size = UDim2.new(1, 0, 0, NUMBER_HINT_HEIGHT)
+	hint.Text = NUMBER_HINT
+	hint.TextColor3 = color(Enum.StudioStyleGuideColor.DimmedText)
+	hint.TextSize = 12
+	hint.TextWrapped = true
+	hint.TextXAlignment = Enum.TextXAlignment.Left
+	hint.TextYAlignment = Enum.TextYAlignment.Top
+	hint.Parent = root
+
+	local function onPointerChanged(input: InputObject)
+		Scrub.report(input)
+		local pan = session.pan
+		local plotSurface = session.surface
+		if not pan.active or plotSurface == nil or session.model == nil then
+			return
+		end
+		if input.UserInputType ~= Enum.UserInputType.MouseMovement then
+			return
+		end
+		local height = plotSurface.AbsoluteSize.Y
+		if height > 0 then
+			session.model:pan(pan.startMin, pan.startMax, (input.Position.Y - pan.startY) / height)
+		end
+	end
+
+	local function beginPan(input: InputObject)
+		Scrub.report(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton3 and session.model ~= nil then
+			session.pan = {
+				active = true,
+				startY = input.Position.Y,
+				startMin = session.model.rangeMin,
+				startMax = session.model.rangeMax,
+			}
+		end
+	end
+
+	local function endPan(input: InputObject)
+		Scrub.report(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton3 then
+			session.pan.active = false
+		end
+	end
+
+	root.InputBegan:Connect(beginPan)
+	root.InputChanged:Connect(onPointerChanged)
+	root.InputEnded:Connect(endPan)
+
+	surface.InputBegan:Connect(function(input)
+		beginPan(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseButton2 or session.model == nil then
+			return
+		end
+		local point = Vector2.new(input.Position.X, input.Position.Y) - surface.AbsolutePosition
+		for _, target in session.targets do
+			if target.kind == "keypoint" then
+				local rect = target.rect
+				if point.X >= rect.Min.X and point.X <= rect.Max.X and point.Y >= rect.Min.Y and point.Y <= rect.Max.Y then
+					if session.model:canRemove(target.index) then
+						session.model:removeKeypoint(target.index)
+					else
+						session.model:resetKeypoint(target.index)
+					end
+					return
+				end
+			end
+		end
+	end)
+	surface.InputChanged:Connect(function(input)
+		onPointerChanged(input)
+		if input.UserInputType == Enum.UserInputType.MouseWheel and session.model ~= nil then
+			local _, alpha = plotPoint(input.Position.X, input.Position.Y)
+			if alpha ~= nil then
+				session.model:zoom(math.clamp(alpha, 0, 1), input.Position.Z > 0)
+			end
+		end
+	end)
+	surface.InputEnded:Connect(function(input)
+		endPan(input)
+	end)
+	surface:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		if session.model ~= nil then
+			renderNumber()
+		end
+	end)
+
+	track(Scrub.attach(surface, {
+		plugin = hostPlugin,
+		cursor = "",
+		onStart = function(mouseX, mouseY)
+			local gesture = session.gesture
+			gesture.moved = false
+			gesture.kind = nil
+			if session.model == nil then
+				return
+			end
+			local hit = findHit(mouseX, mouseY)
+			if hit ~= nil then
+				gesture.kind = hit.kind
+				gesture.index = hit.index
+				if hit.kind == "keypoint" then
+					session.model:selectKeypoint(hit.index)
+				end
+			else
+				local time, alpha = plotPoint(mouseX, mouseY)
+				if time ~= nil and alpha ~= nil then
+					session.model:addKeypoint(time, session.model:alphaToValue(alpha))
+				end
+			end
+		end,
+		onMove = function(mouseX, mouseY)
+			local gesture = session.gesture
+			local model = session.model
+			if gesture.kind == nil or model == nil then
+				return
+			end
+			local time, alpha = plotPoint(mouseX, mouseY)
+			if time == nil or alpha == nil then
+				return
+			end
+			gesture.moved = true
+			if gesture.kind == "keypoint" then
+				model:dragTo(gesture.index, math.clamp(time, 0, 1), model:alphaToValue(math.clamp(alpha, 0, 1)))
+			elseif gesture.kind == "envelope" then
+				model:dragEnvelopeTo(gesture.index, model:alphaToValue(math.clamp(alpha, 0, 1)))
+			end
+		end,
+		onEnd = function()
+			local gesture = session.gesture
+			if session.model ~= nil and (gesture.kind == "keypoint" or gesture.kind == "envelope") then
+				session.model:finishDrag(gesture.moved)
+			end
+			gesture.kind = nil
+			gesture.moved = false
+		end,
+	}))
+
+	numberUi = {
+		root = root,
+		drawing = drawing,
+		scaleTop = scaleHandle(true),
+		scaleBottom = scaleHandle(false),
+		timeBox = timeBox,
+		timeHotspot = timeHotspot,
+		timeMark = timeMark,
+		valueBox = valueBox,
+		envelopeBox = envelopeBox,
+		minBox = minBox,
+		maxBox = maxBox,
+		removeButton = removeButton,
+	}
+end
+
+local function drawLine(parent: Instance, x1: number, y1: number, x2: number, y2: number, thickness: number, transparency: number, zIndex: number)
+	local dx, dy = x2 - x1, y2 - y1
+	local segment = Instance.new("Frame")
+	segment.Active = false
+	segment.AnchorPoint = Vector2.new(0.5, 0.5)
+	segment.BackgroundColor3 = color(Enum.StudioStyleGuideColor.DialogMainButton)
+	segment.BackgroundTransparency = transparency
+	segment.BorderSizePixel = 0
+	segment.Position = UDim2.fromOffset((x1 + x2) * 0.5, (y1 + y2) * 0.5)
+	segment.Rotation = math.deg(math.atan2(dy, dx))
+	segment.Size = UDim2.fromOffset(math.max(math.sqrt(dx * dx + dy * dy), 1), thickness)
+	segment.ZIndex = zIndex
+	segment.Parent = parent
+end
+
+renderNumber = function()
+	local model = session.model
+	if model == nil or numberUi == nil then
+		return
+	end
+
+	local keypoint = model:selectedKeypoint()
+	local timeEditable = not model:isEnd(model.selected)
+	numberUi.timeBox.TextEditable = timeEditable
+	numberUi.timeHotspot.Active = timeEditable
+	numberUi.timeBox.TextColor3 =
+		color(if timeEditable then Enum.StudioStyleGuideColor.MainText else Enum.StudioStyleGuideColor.DimmedText)
+	if not timeEditable then
+		numberUi.timeMark.Visible = false
+	end
+	showText(numberUi.timeBox, keypoint.time)
+	showText(numberUi.valueBox, keypoint.value)
+	showText(numberUi.envelopeBox, keypoint.envelope)
+	showText(numberUi.minBox, model.rangeMin)
+	showText(numberUi.maxBox, model.rangeMax)
+
+	local removable = model:canRemove(model.selected)
+	numberUi.removeButton.Active = removable
+	numberUi.removeButton.AutoButtonColor = removable
+	numberUi.removeButton.TextColor3 = color(
+		Enum.StudioStyleGuideColor.ButtonText,
+		if removable then nil else Enum.StudioStyleGuideModifier.Disabled
+	)
+
+	local drawing = numberUi.drawing
+	for _, child in drawing:GetChildren() do
+		child:Destroy()
+	end
+	table.clear(session.targets)
+
+	local surface = session.surface
+	if surface == nil then
+		return
+	end
+	local size = surface.AbsoluteSize
+	if size.X <= 0 or size.Y <= 0 then
+		numberUi.scaleTop.Visible = false
+		numberUi.scaleBottom.Visible = false
+		return
+	end
+
+	local curveColor = color(Enum.StudioStyleGuideColor.DialogMainButton)
+	local function plotY(value: number): number
+		return (1 - model:valueToAlpha(value)) * size.Y
+	end
+
+	for x = GRID, size.X - 1, GRID do
+		local line = Instance.new("Frame")
+		line.Active = false
+		line.BackgroundColor3 = color(Enum.StudioStyleGuideColor.Border)
+		line.BackgroundTransparency = 0.65
+		line.BorderSizePixel = 0
+		line.Position = UDim2.fromOffset(x, 0)
+		line.Size = UDim2.new(0, 1, 1, 0)
+		line.Parent = drawing
+	end
+
+	local gridStep = model:step()
+	if gridStep > 0 then
+		local v = math.ceil(model.rangeMin / gridStep) * gridStep
+		while v <= model.rangeMax do
+			local y = plotY(v)
+			if y >= 0 and y <= size.Y then
+				local line = Instance.new("Frame")
+				line.Active = false
+				line.BackgroundColor3 = color(Enum.StudioStyleGuideColor.Border)
+				line.BackgroundTransparency = 0.65
+				line.BorderSizePixel = 0
+				line.Position = UDim2.fromOffset(0, y)
+				line.Size = UDim2.new(1, 0, 0, 1)
+				line.Parent = drawing
+			end
+			local nextValue = v + gridStep
+			if nextValue <= v then
+				break
+			end
+			v = nextValue
+		end
+	end
+
+	local zeroY = plotY(0)
+	if zeroY >= 0 and zeroY <= size.Y then
+		local zero = Instance.new("Frame")
+		zero.Active = false
+		zero.AnchorPoint = Vector2.new(0, 0.5)
+		zero.BackgroundColor3 = color(Enum.StudioStyleGuideColor.DimmedText)
+		zero.BackgroundTransparency = 0.4
+		zero.BorderSizePixel = 0
+		zero.Position = UDim2.fromOffset(0, zeroY)
+		zero.Size = UDim2.new(1, 0, 0, 2)
+		zero.Parent = drawing
+	end
+
+	local keypoints = model.keypoints
+	for index = 1, #keypoints - 1 do
+		local left, right = keypoints[index], keypoints[index + 1]
+		local x1, x2 = left.time * size.X, right.time * size.X
+
+		if left.envelope > 0 or right.envelope > 0 then
+			local startX = math.floor(x1)
+			local endX = math.floor(x2)
+			for x = startX, endX - 1, FILL_STEP do
+				local span = x2 - x1
+				local alpha = if span > 0 then math.clamp((x - x1) / span, 0, 1) else 0
+				local value = left.value + (right.value - left.value) * alpha
+				local envelope = left.envelope + (right.envelope - left.envelope) * alpha
+				local yTop = plotY(value + envelope)
+				local yBot = plotY(value - envelope)
+				local column = Instance.new("Frame")
+				column.Active = false
+				column.BackgroundColor3 = curveColor
+				column.BackgroundTransparency = ENVELOPE_FADE
+				column.BorderSizePixel = 0
+				column.Position = UDim2.fromOffset(x, yTop)
+				column.Size = UDim2.fromOffset(FILL_STEP, math.max(yBot - yTop, 1))
+				column.ZIndex = 1
+				column.Parent = drawing
+			end
+		end
+
+		drawLine(drawing, x1, plotY(left.value), x2, plotY(right.value), 2, 0, 2)
+	end
+
+	local selected = model:selectedKeypoint()
+	local selectedIndex = model.selected
+	local originX, originY = selected.time * size.X, plotY(selected.value)
+	for _, side in { 1, -1 } do
+		local near = originY - side * ENVELOPE_HANDLE_CLEARANCE
+		local room = if side > 0 then near else size.Y - near
+		local handleReach = math.abs(plotY(selected.value + side * selected.envelope) - originY)
+		local length = math.clamp(
+			math.max(handleReach - ENVELOPE_HANDLE_CLEARANCE, ENVELOPE_HANDLE_MIN_LENGTH),
+			0,
+			math.max(room, 0)
+		)
+		if length > 0 then
+			local top = if side > 0 then near - length else near
+			table.insert(session.targets, {
+				rect = Rect.new(
+					originX - ENVELOPE_HANDLE_WIDTH / 2,
+					top,
+					originX + ENVELOPE_HANDLE_WIDTH / 2,
+					top + length
+				),
+				kind = "envelope",
+				index = selectedIndex,
+				priority = 2,
+			})
+		end
+
+		local handle = Instance.new("Frame")
+		handle.Active = false
+		handle.AnchorPoint = Vector2.new(0.5, if side > 0 then 1 else 0)
+		handle.BackgroundColor3 = curveColor
+		handle.BackgroundTransparency = if selected.envelope > 0 then 0 else ENVELOPE_FADE
+		handle.BorderSizePixel = 0
+		handle.Position = UDim2.fromOffset(originX, near)
+		handle.Size = UDim2.fromOffset(ENVELOPE_HANDLE_WIDTH, length)
+		handle.Visible = length > 0
+		handle.ZIndex = 3
+		handle.Parent = drawing
+	end
+
+	local low, high = model:bounds()
+	local hasRange = math.abs(high - low) > 1e-6
+	local topY, bottomY = plotY(high), plotY(low)
+	local function guide(y: number)
+		local line = Instance.new("Frame")
+		line.Active = false
+		line.AnchorPoint = Vector2.new(0, 0.5)
+		line.BackgroundColor3 = color(Enum.StudioStyleGuideColor.DimmedText)
+		line.BackgroundTransparency = 0.4
+		line.BorderSizePixel = 0
+		line.Position = UDim2.fromOffset(0, y)
+		line.Size = UDim2.new(1, 0, 0, 1)
+		line.Visible = hasRange
+		line.Parent = drawing
+	end
+	guide(topY)
+	guide(bottomY)
+
+	local scaleVisible = hasRange and math.abs(topY - bottomY) >= 3
+	numberUi.scaleTop.Position = UDim2.new(0.5, 0, 0, topY)
+	numberUi.scaleBottom.Position = UDim2.new(0.5, 0, 0, bottomY)
+	numberUi.scaleTop.Visible = scaleVisible
+	numberUi.scaleBottom.Visible = scaleVisible
+	numberUi.scaleTop.Active = scaleVisible
+	numberUi.scaleBottom.Active = scaleVisible
+	numberUi.scaleTop.BackgroundColor3 = curveColor
+	numberUi.scaleBottom.BackgroundColor3 = curveColor
+
+	for index, point in keypoints do
+		local alpha = model:valueToAlpha(point.value)
+		local x, y = point.time * size.X, (1 - alpha) * size.Y
+		local half = NUMBER_MARKER / 2 + 1
+		table.insert(session.targets, {
+			rect = Rect.new(x - half, y - half, x + half, y + half),
+			kind = "keypoint",
+			index = index,
+			priority = 3,
+		})
+
+		local marker = Instance.new("Frame")
+		marker.Active = false
+		marker.AnchorPoint = Vector2.new(0.5, 0.5)
+		marker.BackgroundColor3 = curveColor
+		marker.BorderSizePixel = 0
+		marker.Position = UDim2.fromScale(point.time, 1 - alpha)
+		marker.Size = UDim2.fromOffset(NUMBER_MARKER, NUMBER_MARKER)
+		marker.ZIndex = 4
+		marker.Parent = drawing
+
+		local stroke = Instance.new("UIStroke")
+		stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		stroke.Color = color(
+			if index == selectedIndex then Enum.StudioStyleGuideColor.BrightText else Enum.StudioStyleGuideColor.Border
+		)
+		stroke.Thickness = if index == selectedIndex then 2 else 1
+		stroke.Parent = marker
+	end
+end
+
+local function openNumber(value: NumberSequence?, onCommit: (NumberSequence) -> ())
+	if numberUnsub ~= nil then
+		numberUnsub()
+		numberUnsub = nil
+	end
+	session.model = SequenceModel.new(value, onCommit)
+	numberUnsub = session.model:subscribe(function()
+		renderNumber()
+	end)
+	if numberUi == nil then
+		buildNumberUi()
+	end
+	renderNumber()
+end
+
+local function rebuildNumberUi()
+	destroyNumberUi()
+	buildNumberUi()
+	renderNumber()
+end
+
 --[[
 	Opens the editor on one parameter. `kind` is "numberSequence",
 	"colorSequence" or "color", the last being a single Color3 rather than a
-	sequence. `commit` is called with a rebuilt value of that same type after
+	sequence. `onCommit` is called with a rebuilt value of that same type after
 	every completed edit; the caller owns how that reaches the instance, so undo
 	history stays in one place.
 ]]
 function VFXSequenceEditor.Open(pluginRef: Plugin, title: string, kind: string, value: any, onCommit: (any) -> ())
+	hostPlugin = pluginRef
 	if widget == nil then
 		-- Tall enough that the colour picker gets a usable square underneath the
 		-- gradient; the number plot simply grows into the same room.
@@ -1310,7 +1720,12 @@ function VFXSequenceEditor.Open(pluginRef: Plugin, title: string, kind: string, 
 		table.insert(
 			connections,
 			settings().Studio.ThemeChanged:Connect(function()
-				if state ~= nil and widget.Enabled then
+				if widget == nil or not widget.Enabled then
+					return
+				end
+				if session.model ~= nil then
+					rebuildNumberUi()
+				elseif state ~= nil then
 					build()
 					render()
 				end
@@ -1318,15 +1733,16 @@ function VFXSequenceEditor.Open(pluginRef: Plugin, title: string, kind: string, 
 		)
 
 		-- Backstops for a release the widget's own handlers never see, because it
-		-- happened outside the window or over something that swallowed it. Both
-		-- are event driven: if Studio routes neither to a floating widget they
-		-- simply never fire, where a check of the live button state would end
-		-- every drag on the first movement instead.
+		-- happened outside the window or over something that swallowed it. A
+		-- number drag ends itself through its UIDragDetector; this is the colour
+		-- drag, and the middle-button pan.
 		table.insert(
 			connections,
 			UserInputService.InputEnded:Connect(function(input)
 				if input.UserInputType == Enum.UserInputType.MouseButton1 and ui ~= nil and state ~= nil then
 					ui.endDrag()
+				elseif input.UserInputType == Enum.UserInputType.MouseButton3 then
+					session.pan.active = false
 				end
 			end)
 		)
@@ -1337,40 +1753,38 @@ function VFXSequenceEditor.Open(pluginRef: Plugin, title: string, kind: string, 
 				if ui ~= nil and state ~= nil then
 					ui.endDrag()
 				end
+				session.pan.active = false
+				Scrub.reset()
 			end)
 		)
 	end
 
 	widget.Title = title
-	dragIndex = nil
-	envelopeIndex = nil
-	pickerDrag = nil
 
-	local keypoints = readKeypoints(kind, value)
-	--Framed to the curve it is about to show. A colour has no vertical range of
-	--its own, and takes the nominal one so that the conversions need no second
-	--path through for it.
-	local rangeMin, rangeMax = 0, FLAT_RANGE_SPAN
 	if kind == "numberSequence" then
-		rangeMin, rangeMax = framedRange(keypoints)
+		closeColorView()
+		openNumber(value, onCommit)
+	else
+		closeNumberView()
+		dragIndex = nil
+		pickerDrag = nil
+
+		state = {
+			title = title,
+			kind = kind,
+			keypoints = readKeypoints(kind, value),
+			selected = 1,
+			commit = onCommit,
+			-- White, until the first render reads the selected keypoint's colour.
+			hue = 0,
+			sat = 0,
+			val = 1,
+		}
+
+		build()
+		render()
 	end
 
-	state = {
-		title = title,
-		kind = kind,
-		keypoints = keypoints,
-		selected = 1,
-		commit = onCommit,
-		rangeMin = rangeMin,
-		rangeMax = rangeMax,
-		-- White, until the first render reads the selected keypoint's colour.
-		hue = 0,
-		sat = 0,
-		val = 1,
-	}
-
-	build()
-	render()
 	widget.Enabled = true
 end
 
@@ -1382,11 +1796,12 @@ function VFXSequenceEditor.Destroy()
 	end
 	table.clear(connections)
 
+	closeNumberView()
 	state = nil
 	ui = nil
 	dragIndex = nil
-	envelopeIndex = nil
 	pickerDrag = nil
+	hostPlugin = nil
 
 	if widget ~= nil then
 		widget:Destroy()
